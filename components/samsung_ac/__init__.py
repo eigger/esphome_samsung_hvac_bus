@@ -4,6 +4,7 @@ from esphome.components import (
     uart,
     sensor,
     binary_sensor,
+    button,
     switch,
     select,
     number,
@@ -46,7 +47,7 @@ from esphome import pins
 
 CODEOWNERS = ["matthias882", "lanwin", "omerfaruk-aran"]
 DEPENDENCIES = ["uart"]
-AUTO_LOAD = ["sensor", "binary_sensor", "switch", "select", "number", "climate", "text_sensor"]
+AUTO_LOAD = ["sensor", "binary_sensor", "button", "switch", "select", "number", "climate", "text_sensor"]
 MULTI_CONF = False
 
 CONF_SAMSUNG_AC_ID = "samsung_ac_id"
@@ -54,6 +55,7 @@ CONF_SAMSUNG_AC_ID = "samsung_ac_id"
 samsung_ac = cg.esphome_ns.namespace("samsung_ac")
 Samsung_AC = samsung_ac.class_("Samsung_AC", cg.PollingComponent, uart.UARTDevice)
 Samsung_AC_Device = samsung_ac.class_("Samsung_AC_Device")
+Samsung_AC_Button = samsung_ac.class_("Samsung_AC_Button", button.Button)
 Samsung_AC_Switch = samsung_ac.class_("Samsung_AC_Switch", switch.Switch)
 Samsung_AC_Mode_Select = samsung_ac.class_("Samsung_AC_Mode_Select", select.Select)
 Samsung_AC_Water_Heater_Mode_Select = samsung_ac.class_(
@@ -98,6 +100,7 @@ CONF_DEVICE_WATER_TEMPERATURE = "water_temperature"
 CONF_DEVICE_WATER_TARGET_TEMPERATURE = "water_target_temperature"
 CONF_DEVICE_POWER = "power"
 CONF_DEVICE_AUTOMATIC_CLEANING = "automatic_cleaning"
+CONF_DEVICE_FILTER_RESET = "filter_reset"
 CONF_DEVICE_PLASMA_ION = "plasma_ion"
 CONF_DEVICE_WATER_HEATER_POWER = "water_heater_power"
 CONF_DEVICE_MODE = "mode"
@@ -495,6 +498,12 @@ def outdoor_capacity_hp_sensor_schema(message: int):
     )
 
 
+def validate_device(config):
+    if CONF_DEVICE_FILTER_RESET in config and len(config[CONF_DEVICE_ADDRESS]) == 2:
+        raise cv.Invalid("filter_reset is only supported for NASA devices")
+    return config
+
+
 DEVICE_SCHEMA = cv.Schema(
     {
         cv.GenerateID(CONF_DEVICE_ID): cv.declare_id(Samsung_AC_Device),
@@ -542,6 +551,9 @@ DEVICE_SCHEMA = cv.Schema(
         ),
         cv.Optional(CONF_DEVICE_AUTOMATIC_CLEANING): switch.switch_schema(
             Samsung_AC_Switch, icon="mdi:broom"
+        ),
+        cv.Optional(CONF_DEVICE_FILTER_RESET): button.button_schema(
+            Samsung_AC_Button, icon="mdi:air-filter"
         ),
         cv.Optional(CONF_DEVICE_PLASMA_ION): switch.switch_schema(
             Samsung_AC_Switch, icon="mdi:leaf"
@@ -863,6 +875,7 @@ DEVICE_SCHEMA = cv.Schema(
         ),
     }
 )
+DEVICE_SCHEMA = cv.All(DEVICE_SCHEMA, validate_device)
 
 CUSTOM_SENSOR_KEYS = [
     CONF_DEVICE_ROOM_TEMPERATURE_MODIFIED,
@@ -1057,6 +1070,10 @@ async def to_code(config):
             CONF_DEVICE_AUTOMATIC_CLEANING: (
                 switch.new_switch,
                 var_dev.set_automatic_cleaning_switch,
+            ),
+            CONF_DEVICE_FILTER_RESET: (
+                button.new_button,
+                var_dev.set_filter_reset_button,
             ),
             CONF_DEVICE_PLASMA_ION: (
                 switch.new_switch,
@@ -1280,23 +1297,40 @@ async def to_code(config):
 
         cg.add(var.register_device(var_dev))
 
-    # If debug MQTT is enabled on ESP32, we need ESP-IDF's built-in mqtt component.
-    # ESPHome may exclude it by default to reduce compile time, so re-enable it only when needed.
+    # If debug MQTT is enabled on ESP32, we need ESP-IDF's mqtt component.
+    # Up to ESP-IDF 5 it is built in, but ESPHome may exclude it by default to reduce compile time,
+    # so re-enable it only when needed. ESP-IDF 6 moved it to an external component.
     if CORE.is_esp32 and config[CONF_DEBUG_MQTT_HOST]:
         cg.add_define("SAMSUNG_AC_DEBUG_MQTT")
         try:
-            from esphome.components.esp32 import include_builtin_idf_component
+            from esphome.components.esp32 import idf_version
 
-            include_builtin_idf_component("mqtt")
+            mqtt_is_external = idf_version() >= cv.Version(6, 0, 0)
         except Exception:
+            mqtt_is_external = False
+
+        if mqtt_is_external:
+            from esphome.components.esp32 import add_idf_component
+
+            add_idf_component(name="espressif/mqtt", ref="1.0.0")
+            # esp-mqtt links esp_tls even for plain MQTT
+            from esphome.components.esp32 import request_tls
+
+            request_tls()
+        else:
             try:
-                from esphome.components.esp32 import include_idf_component
+                from esphome.components.esp32 import include_builtin_idf_component
 
-                include_idf_component("mqtt")
+                include_builtin_idf_component("mqtt")
             except Exception:
-                from esphome.components.esp32 import add_idf_component
+                try:
+                    from esphome.components.esp32 import include_idf_component
 
-                add_idf_component("mqtt")
+                    include_idf_component("mqtt")
+                except Exception:
+                    from esphome.components.esp32 import add_idf_component
+
+                    add_idf_component("mqtt")
 
     cg.add(
         var.set_debug_mqtt(

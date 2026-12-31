@@ -1587,6 +1587,97 @@ void test_protocol_detection()
     // Note: protocol_processing stays as NonNASA (it doesn't switch back to NASA)
 }
 
+void test_nasa_filter_reset_encode()
+{
+    std::cout << "test_nasa_filter_reset_encode" << std::endl;
+
+    DebugTarget target;
+    NasaProtocol protocol;
+    ProtocolRequest req;
+    req.filter_reset = true;
+
+    protocol.publish_request(&target, "20.00.00", req);
+    protocol.protocol_update(&target);
+
+    assert(!target.last_publish_data.empty());
+    auto bytes = hex_to_bytes(target.last_publish_data);
+    Packet decoded;
+    auto res = decoded.decode(bytes);
+    assert(res.type == DecodeResultType::Processed);
+    assert(decoded.da.to_string() == "20.00.00");
+    assert(decoded.command.dataType == DataType::Request);
+    assert(decoded.messages.size() == 1);
+    assert(decoded.messages[0].messageNumber == MessageNumber::NASA_FILTER_CLEAN);
+    assert(decoded.messages[0].value == 1);
+}
+
+void test_nasa_negative_room_temperature()
+{
+    std::cout << "test_nasa_negative_room_temperature" << std::endl;
+
+    protocol_processing = ProtocolProcessing::NASA;
+    DebugTarget target;
+    // -5.0 degC = -50 = 0xFFCE (two's complement uint16)
+    Packet packet = Packet::create(Address::parse("80.ff.00"), DataType::Notification,
+                                   MessageNumber::VAR_in_temp_room_f, static_cast<uint16_t>(-50));
+    packet.sa = Address::parse("20.00.00");
+    auto bytes = packet.encode();
+    test_process_data(bytes_to_hex(bytes), target);
+    assert(target.last_set_room_temperature_address == "20.00.00");
+    assert(std::abs(target.last_set_room_temperature_value - (-5.0f)) < 0.01f);
+}
+
+void test_nasa_frame_boundary_validation()
+{
+    std::cout << "test_nasa_frame_boundary_validation" << std::endl;
+
+    // Helper to build a NASA frame with a valid CRC for any raw body after size bytes
+    auto test_crc16 = [](const std::vector<uint8_t> &data, int startIndex, int length) -> uint16_t {
+        uint16_t crc = 0;
+        for (int index = startIndex; index < startIndex + length; ++index)
+        {
+            crc = crc ^ (static_cast<uint16_t>(data[index]) << 8);
+            for (uint8_t i = 0; i < 8; i++)
+                crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1);
+        }
+        return crc;
+    };
+    auto build_nasa_raw = [&](const std::vector<uint8_t> &body) {
+        std::vector<uint8_t> pkt;
+        pkt.push_back(0x32);
+        pkt.push_back(0);
+        pkt.push_back(0);
+        pkt.insert(pkt.end(), body.begin(), body.end());
+        uint16_t end_pos = static_cast<uint16_t>(pkt.size() + 1);
+        pkt[1] = static_cast<uint8_t>(end_pos >> 8);
+        pkt[2] = static_cast<uint8_t>(end_pos & 0xFF);
+        uint16_t crc = test_crc16(pkt, 3, end_pos - 4);
+        pkt.push_back(static_cast<uint8_t>(crc >> 8));
+        pkt.push_back(static_cast<uint8_t>(crc & 0xFF));
+        pkt.push_back(0x34);
+        return pkt;
+    };
+
+    // Base header: sa=20.00.00, da=80.ff.00, cmd=c0.14.01 (Notification), capacity=1
+    // 1) Truncated message (only 2 bytes instead of 3 for Enum)
+    {
+        std::vector<uint8_t> body = {0x20, 0x00, 0x00, 0x80, 0xff, 0x00, 0xc0, 0x14, 0x01, 0x01, 0x40, 0x00};
+        auto pkt = build_nasa_raw(body);
+        Packet decoded;
+        auto res = decoded.decode(pkt);
+        assert(res.type == DecodeResultType::Discard);
+    }
+
+    // 2) Valid message plus 1 trailing garbage byte before CRC
+    {
+        std::vector<uint8_t> body = {0x20, 0x00, 0x00, 0x80, 0xff, 0x00, 0xc0, 0x14, 0x01, 0x01, 0x40, 0x00, 0x01, 0xaa};
+        auto pkt = build_nasa_raw(body);
+        Packet decoded;
+        auto res = decoded.decode(pkt);
+        assert(res.type == DecodeResultType::Discard);
+    }
+}
+
 int main(int argc, char *argv[])
 {
     test_nasa_1();
@@ -1638,4 +1729,9 @@ int main(int argc, char *argv[])
     // Low priority: Integration sequence tests
     test_nasa_sequence();
     test_protocol_detection();
+
+    // Stage 1 upstream backport tests
+    test_nasa_filter_reset_encode();
+    test_nasa_negative_room_temperature();
+    test_nasa_frame_boundary_validation();
 };
