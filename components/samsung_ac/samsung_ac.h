@@ -41,6 +41,7 @@ namespace esphome
       uint32_t nextRetry;
       uint32_t timeout;
       uint8_t retries;
+      std::function<void()> on_sent;
     };
 
     class Samsung_AC : public PollingComponent,
@@ -80,6 +81,13 @@ namespace esphome
       {
         this->flow_control_pin_ = flow_control_pin;
       }
+
+      void set_flow_control_tx_delay_ms(uint32_t value)
+      {
+        this->flow_control_tx_delay_ms_ = value;
+      }
+
+      void set_device_address(const std::string &address);
 
       void set_debug_mqtt(std::string host, int port, std::string username, std::string password)
       {
@@ -129,6 +137,13 @@ namespace esphome
       }
 
       void publish_data(uint8_t id, std::vector<uint8_t> &&data);
+      void publish_data_once(uint8_t id, std::vector<uint8_t> &&data, std::function<void()> on_sent) override;
+
+      void set_display_light(const std::string &address, optional<bool> value) override
+      {
+        execute_if_device_exists(address, [value](Samsung_AC_Device *dev)
+                                 { dev->update_display_light(value); });
+      }
 
       void ack_data(uint8_t id);
 
@@ -189,6 +204,26 @@ namespace esphome
       {
         execute_if_device_exists(address, [value](Samsung_AC_Device *dev)
                                  { dev->update_automatic_cleaning(value); });
+      }
+      void set_silence_mode(const std::string address, bool value) override
+      {
+        execute_if_device_exists(address, [value](Samsung_AC_Device *dev)
+                                 { dev->update_silence_mode(value); });
+      }
+      void set_thermo_state(const std::string address, bool value) override
+      {
+        execute_if_device_exists(address, [value](Samsung_AC_Device *dev)
+                                 { dev->update_thermo_state(value); });
+      }
+      void set_defrost_state(const std::string address, bool value) override
+      {
+        execute_if_device_exists(address, [value](Samsung_AC_Device *dev)
+                                 { dev->update_defrost_state(value); });
+      }
+      void set_operation_mode_real(const std::string address, int value) override
+      {
+        execute_if_device_exists(address, [value](Samsung_AC_Device *dev)
+                                 { dev->update_operation_mode_real(value); });
       }
       void set_plasma_ion(const std::string address, bool value) override
       {
@@ -406,6 +441,7 @@ namespace esphome
 
       // settings from yaml
       GPIOPin *flow_control_pin_{nullptr};
+      uint32_t flow_control_tx_delay_ms_{0};
       std::string debug_mqtt_host = "";
       uint16_t debug_mqtt_port = 1883;
       std::string debug_mqtt_username = "";

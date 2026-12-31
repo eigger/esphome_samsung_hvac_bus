@@ -126,13 +126,16 @@ namespace esphome
             return crc;
         };
 
+        static Address my_address{AddressClass::JIGTester, 0xFF, 0};
+
         Address Address::get_my_address()
         {
-            Address address;
-            address.klass = AddressClass::JIGTester;
-            address.channel = 0xFF;
-            address.address = 0;
-            return address;
+            return my_address;
+        }
+
+        void Address::set_my_address(const Address &address)
+        {
+            my_address = address;
         }
 
         Address Address::parse(const std::string &str)
@@ -518,13 +521,54 @@ namespace esphome
 
         void NasaProtocol::protocol_update(MessageTarget *target)
         {
-            for (const auto &pair : outgoing_queue_)
+            update_displays(target);
+            // State callbacks may enqueue new controls while this batch is being sent.
+            std::map<std::string, ProtocolRequest> batch;
+            batch.swap(outgoing_queue_);
+            for (const auto &pair : batch)
             {
                 const std::string &address = pair.first;
-                const ProtocolRequest &request = pair.second;
+                ProtocolRequest request = pair.second;
+                auto display = displays_.find(address);
+                if (request.display_light.has_value())
+                {
+                    if (display == displays_.end())
+                        request.display_light.reset();
+                    else if (display->second.phase != DisplayPhase::Idle && display->second.phase != DisplayPhase::ReadDue)
+                    {
+                        auto &pending = outgoing_queue_[address];
+                        if (!pending.display_light.has_value())
+                            pending.display_light = request.display_light;
+                        request.display_light.reset();
+                    }
+                }
 
                 Address da = Address::parse(address);
                 if (da.klass == AddressClass::Undefined)
+                    continue;
+
+                if (request.display_light.has_value())
+                {
+                    // Keep climate fields on the existing acknowledged/retried path.
+                    auto light = Packet::create(da, DataType::Request, MessageNumber::ENUM_in_display_light,
+                                                request.display_light.value() ? 1 : 0);
+                    auto &state = display->second;
+                    state.phase = DisplayPhase::CommandQueued;
+                    state.packet_number = light.command.packetNumber;
+                    target->set_display_light(address, {});
+                    LOG_PACKET_SEND("Display light", light);
+                    target->publish_data_once(light.command.packetNumber, light.encode(), [this, target, address]()
+                    {
+                        auto &state = displays_.at(address);
+                        state.phase = DisplayPhase::CommandSent;
+                        state.sent_at = target->get_miliseconds();
+                    });
+                }
+
+                if (!(request.mode || request.power || request.waterheatermode || request.water_heater_power ||
+                      request.automatic_cleaning || request.silence_mode || request.filter_reset || request.plasma_ion ||
+                      request.target_temp || request.water_outlet_target || request.target_water_temp ||
+                      request.fan_mode || request.alt_mode || request.sleep_wired_controller || request.swing_mode))
                     continue;
 
                 Packet packet = Packet::createa_partial(da, DataType::Request);
@@ -555,6 +599,13 @@ namespace esphome
                     MessageSet automatic_cleaning(MessageNumber::ENUM_in_operation_automatic_cleaning);
                     automatic_cleaning.value = request.automatic_cleaning.value() ? 1 : 0;
                     packet.messages.push_back(automatic_cleaning);
+                }
+
+                if (request.silence_mode)
+                {
+                    MessageSet silence_mode(MessageNumber::ENUM_IN_SILENCE);
+                    silence_mode.value = request.silence_mode.value() ? 1 : 0;
+                    packet.messages.push_back(silence_mode);
                 }
 
                 if (request.filter_reset)
@@ -606,6 +657,13 @@ namespace esphome
                     packet.messages.push_back(fanmode);
                 }
 
+                if (request.sleep_wired_controller)
+                {
+                    MessageSet sleep(MessageNumber::ENUM_in_wired_controller_sleep);
+                    sleep.value = request.sleep_wired_controller.value() ? 1 : 0;
+                    packet.messages.push_back(sleep);
+                }
+
                 if (request.alt_mode)
                 {
                     MessageSet altmode(MessageNumber::ENUM_in_alt_mode);
@@ -631,12 +689,127 @@ namespace esphome
 
                 target->publish_data(packet.command.packetNumber, packet.encode());
             }
-            outgoing_queue_.clear();
+        }
+
+        void NasaProtocol::enable_display_light(const std::string &address)
+        {
+            if (is_nasa_address(address))
+                displays_.emplace(Address::parse(address).to_string(), DisplayState{});
+        }
+
+        void NasaProtocol::refresh_display_light(const std::string &address)
+        {
+            // Reuse the bounded Read/Response verification path.
+            // At most one refresh is pending per indoor unit.
+            const auto it = displays_.find(Address::parse(address).to_string());
+            if (it != displays_.end())
+                it->second.refresh_pending = true;
+        }
+
+        void NasaProtocol::update_displays(MessageTarget *target)
+        {
+            for (auto &entry : displays_)
+            {
+                const auto &address = entry.first;
+                auto &state = entry.second;
+                const uint32_t elapsed = target->get_miliseconds() - state.sent_at;
+                const auto queued = outgoing_queue_.find(address);
+                const bool pending_command = queued != outgoing_queue_.end() && queued->second.display_light.has_value();
+                if (state.phase == DisplayPhase::Reading && elapsed >= 2000)
+                {
+                    LOGW("Display light read timed out for %s", address.c_str());
+                    state.phase = DisplayPhase::Idle;
+                    target->set_display_light(address, {});
+                }
+                if (state.phase == DisplayPhase::CommandSent && elapsed >= 500)
+                    state.phase = DisplayPhase::ReadDue;
+                if (state.phase == DisplayPhase::Idle && state.refresh_pending)
+                    state.phase = DisplayPhase::ReadDue;
+                if (state.phase != DisplayPhase::ReadDue || pending_command)
+                    continue;
+
+                state.refresh_pending = false;
+                auto packet = Packet::create(Address::parse(address), DataType::Read, MessageNumber::ENUM_in_display_light, 0);
+                state.phase = DisplayPhase::ReadQueued;
+                state.packet_number = packet.command.packetNumber;
+                target->set_display_light(address, {});
+                target->publish_data_once(packet.command.packetNumber, packet.encode(), [this, target, address]()
+                {
+                    auto &state = displays_.at(address);
+                    state.phase = DisplayPhase::Reading;
+                    state.sent_at = target->get_miliseconds();
+                });
+            }
+        }
+
+        bool NasaProtocol::process_display_packet(MessageTarget *target, Packet &packet)
+        {
+            const auto source = packet.sa.to_string();
+            auto entry = displays_.find(source);
+            if (entry == displays_.end())
+                return false;
+            auto &state = entry->second;
+            const auto type = packet.command.dataType;
+            if (type == DataType::Notification)
+            {
+                for (const auto &message : packet.messages)
+                {
+                    if (message.messageNumber != MessageNumber::ENUM_in_operation_power || message.value > 1)
+                        continue;
+                    const bool power = message.value == 1;
+                    if (!state.power.has_value() || state.power.value() != power)
+                    {
+                        state.power = power;
+                        state.refresh_pending = true;
+                        target->set_display_light(source, {});
+                    }
+                }
+                return false;
+            }
+            if (packet.da.to_string() != Address::get_my_address().to_string() || packet.command.packetNumber != state.packet_number)
+                return false;
+            if (state.phase == DisplayPhase::Idle || state.phase == DisplayPhase::ReadDue)
+                return false;
+            if (type == DataType::Ack)
+                return true; // Receipt is not confirmation of display state.
+            if (type == DataType::Nack)
+            {
+                if (state.phase == DisplayPhase::Reading || state.phase == DisplayPhase::CommandSent)
+                {
+                    state.phase = DisplayPhase::Idle;
+                    state.refresh_pending = false;
+                    target->set_display_light(source, {});
+                    LOGW("Display light request rejected by %s", source.c_str());
+                }
+                return true;
+            }
+            if (type != DataType::Response || state.phase != DisplayPhase::Reading)
+                return false;
+            for (const auto &message : packet.messages)
+            {
+                if (message.messageNumber != MessageNumber::ENUM_in_display_light)
+                    continue;
+                if (target->get_miliseconds() - state.sent_at >= 2000)
+                    return true;
+                state.phase = DisplayPhase::Idle;
+                const auto queued = outgoing_queue_.find(source);
+                const bool superseded = state.refresh_pending ||
+                    (queued != outgoing_queue_.end() && queued->second.display_light.has_value());
+                if (!superseded && (message.value == 0 || message.value == 1))
+                    target->set_display_light(source, message.value == 1);
+                else
+                    target->set_display_light(source, {});
+                return true;
+            }
+            return false;
         }
 
         void NasaProtocol::publish_request(MessageTarget *target, const std::string &address, ProtocolRequest &request)
         {
             ProtocolRequest &queued = outgoing_queue_[address];
+
+            if (request.display_light.has_value())
+                queued.display_light = request.display_light;
 
             if (request.mode)
             {
@@ -655,6 +828,9 @@ namespace esphome
 
             if (request.automatic_cleaning)
                 queued.automatic_cleaning = request.automatic_cleaning;
+
+            if (request.silence_mode)
+                queued.silence_mode = request.silence_mode;
 
             if (request.filter_reset)
                 queued.filter_reset = request.filter_reset;
@@ -682,6 +858,17 @@ namespace esphome
 
             if (request.alt_mode)
                 queued.alt_mode = request.alt_mode;
+
+            // The last selected preset wins, even before the unit reports the previous one
+            if (request.sleep_wired_controller.has_value() && request.sleep_wired_controller.value())
+            {
+                queued.alt_mode.reset();
+                queued.sleep_wired_controller = true;
+            }
+            else if (request.sleep_wired_controller.has_value())
+                queued.sleep_wired_controller = false;
+            else if (request.alt_mode && queued.sleep_wired_controller.has_value() && queued.sleep_wired_controller.value())
+                queued.sleep_wired_controller.reset();
 
             if (request.swing_mode)
                 queued.swing_mode = request.swing_mode;
@@ -840,6 +1027,24 @@ namespace esphome
                 target->set_automatic_cleaning(source, message.value != 0);
                 break;
             }
+            case MessageNumber::ENUM_IN_SILENCE:
+            {
+                LOG_MESSAGE(ENUM_IN_SILENCE, (double)message.value, source, dest);
+                target->set_silence_mode(source, message.value != 0);
+                break;
+            }
+            case MessageNumber::ENUM_IN_STATE_THERMO:
+            {
+                LOG_MESSAGE(ENUM_IN_STATE_THERMO, (double)message.value, source, dest);
+                target->set_thermo_state(source, message.value != 0);
+                break;
+            }
+            case MessageNumber::ENUM_in_state_defrost_mode:
+            {
+                LOG_MESSAGE(ENUM_in_state_defrost_mode, (double)message.value, source, dest);
+                target->set_defrost_state(source, message.value != 0);
+                break;
+            }
             case MessageNumber::ENUM_in_control_plasma_ion:
             {
                 LOG_MESSAGE(ENUM_in_control_plasma_ion, (double)message.value, source, dest);
@@ -967,6 +1172,7 @@ namespace esphome
             case MessageNumber::ENUM_in_operation_mode_real:
             {
                 LOG_MESSAGE(ENUM_in_operation_mode_real, (double)message.value, source, dest);
+                target->set_operation_mode_real(source, (int)message.value);
                 target->set_indoor_real_mode_text_sensor(source, message.value);
                 break;
             }
@@ -1090,6 +1296,12 @@ namespace esphome
             if (debug_log_undefined_messages)
             {
                 LOG_PACKET_RECV("MSG: %s", packet_);
+            }
+
+            if (static_cast<NasaProtocol *>(get_protocol(source))->process_display_packet(target, packet_))
+            {
+                LOG_PACKET_RECV("Display light", packet_);
+                return;
             }
 
             if (packet_.command.dataType == DataType::Ack)
