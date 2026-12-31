@@ -111,9 +111,32 @@ public:
         last_set_silence_mode_value = value;
     }
 
-    void set_thermo_state(const std::string address, bool value) override {}
-    void set_defrost_state(const std::string address, bool value) override {}
-    void set_operation_mode_real(const std::string address, int value) override {}
+    std::string last_set_thermo_state_address;
+    bool last_set_thermo_state_value = false;
+    void set_thermo_state(const std::string address, bool value) override
+    {
+        cout << "> " << address << " set_thermo_state=" << to_string(value) << endl;
+        last_set_thermo_state_address = address;
+        last_set_thermo_state_value = value;
+    }
+
+    std::string last_set_defrost_state_address;
+    bool last_set_defrost_state_value = false;
+    void set_defrost_state(const std::string address, bool value) override
+    {
+        cout << "> " << address << " set_defrost_state=" << to_string(value) << endl;
+        last_set_defrost_state_address = address;
+        last_set_defrost_state_value = value;
+    }
+
+    std::string last_set_operation_mode_real_address;
+    int last_set_operation_mode_real_value = -1;
+    void set_operation_mode_real(const std::string address, int value) override
+    {
+        cout << "> " << address << " set_operation_mode_real=" << to_string(value) << endl;
+        last_set_operation_mode_real_address = address;
+        last_set_operation_mode_real_value = value;
+    }
 
     std::string last_set_plasma_ion_address;
     bool last_set_plasma_ion_value;

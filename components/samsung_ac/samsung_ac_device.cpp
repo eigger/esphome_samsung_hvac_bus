@@ -190,6 +190,9 @@ namespace esphome
       {
         this->clear_custom_fan_mode_();
 
+        if (value == FanMode::Turbo && !device->supports_turbo_mode())
+          return;
+
         std::string custom = fanmode_to_custom_climatefanmode(value);
         if (!custom.empty())
         {

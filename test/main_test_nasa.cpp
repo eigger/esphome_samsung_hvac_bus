@@ -1676,6 +1676,15 @@ void test_nasa_frame_boundary_validation()
         auto res = decoded.decode(pkt);
         assert(res.type == DecodeResultType::Discard);
     }
+
+    // 3) Structure message (type bits = 3, e.g. 0x4600) with capacity != 1
+    {
+        std::vector<uint8_t> body = {0x20, 0x00, 0x00, 0x80, 0xff, 0x00, 0xc0, 0x14, 0x01, 0x02, 0x46, 0x00, 0x01, 0x02, 0x40, 0x00, 0x01};
+        auto pkt = build_nasa_raw(body);
+        Packet decoded;
+        auto res = decoded.decode(pkt);
+        assert(res.type == DecodeResultType::Discard);
+    }
 }
 
 void test_nasa_silence_mode()
@@ -1705,6 +1714,38 @@ void test_nasa_silence_mode()
     test_process_data(bytes_to_hex(nbytes), target);
     assert(target.last_set_silence_mode_address == "20.00.00");
     assert(target.last_set_silence_mode_value == true);
+}
+
+void test_nasa_hvac_action_dispatch()
+{
+    std::cout << "test_nasa_hvac_action_dispatch" << std::endl;
+
+    protocol_processing = ProtocolProcessing::NASA;
+    DebugTarget target;
+
+    // Thermo state (0x4028 = 1)
+    Packet thermo_pkt = Packet::create(Address::parse("80.ff.00"), DataType::Notification,
+                                       MessageNumber::ENUM_IN_STATE_THERMO, 1);
+    thermo_pkt.sa = Address::parse("20.00.00");
+    test_process_data(bytes_to_hex(thermo_pkt.encode()), target);
+    assert(target.last_set_thermo_state_address == "20.00.00");
+    assert(target.last_set_thermo_state_value == true);
+
+    // Defrost state (0x402E = 1)
+    Packet defrost_pkt = Packet::create(Address::parse("80.ff.00"), DataType::Notification,
+                                        MessageNumber::ENUM_in_state_defrost_mode, 1);
+    defrost_pkt.sa = Address::parse("20.00.00");
+    test_process_data(bytes_to_hex(defrost_pkt.encode()), target);
+    assert(target.last_set_defrost_state_address == "20.00.00");
+    assert(target.last_set_defrost_state_value == true);
+
+    // Operation mode real (0x4002 = 11 -> AutoCool)
+    Packet mode_real_pkt = Packet::create(Address::parse("80.ff.00"), DataType::Notification,
+                                          MessageNumber::ENUM_in_operation_mode_real, 11);
+    mode_real_pkt.sa = Address::parse("20.00.00");
+    test_process_data(bytes_to_hex(mode_real_pkt.encode()), target);
+    assert(target.last_set_operation_mode_real_address == "20.00.00");
+    assert(target.last_set_operation_mode_real_value == 11);
 }
 
 void test_calc_action()
@@ -1755,6 +1796,15 @@ void test_nasa_display_light_state_machine()
     assert(read_pkt.messages.size() == 1);
     assert(read_pkt.messages[0].messageNumber == MessageNumber::ENUM_in_display_light);
 
+    // Ack must be consumed without confirming display state
+    target.display_called = false;
+    Packet ack_pkt = Packet::create(Address::parse("80.ff.00"), DataType::Ack,
+                                    MessageNumber::ENUM_in_display_light, 0);
+    ack_pkt.sa = Address::parse("20.00.01");
+    ack_pkt.command.packetNumber = read_pkt.command.packetNumber;
+    assert(protocol.process_display_packet(&target, ack_pkt) == true);
+    assert(target.display_called == false);
+
     // Late unrelated response after 2000ms must NOT be swallowed by display handler (b81f24c fix)
     target.now_ms = 3500;
     Packet unrelated = Packet::create(Address::parse("80.ff.00"), DataType::Response,
@@ -1773,6 +1823,51 @@ void test_nasa_display_light_state_machine()
     assert(protocol.process_display_packet(&target, resp) == true);
     assert(target.display_called == true);
     assert(target.last_display.has_value() && target.last_display.value() == true);
+
+    // refresh_display_light queues a new Read on next protocol_update
+    target.last_publish_data.clear();
+    protocol.refresh_display_light("20.00.01");
+    protocol.protocol_update(&target);
+    assert(!target.last_publish_data.empty());
+    auto refresh_bytes = hex_to_bytes(target.last_publish_data);
+    Packet refresh_pkt;
+    assert(refresh_pkt.decode(refresh_bytes).type == DecodeResultType::Processed);
+    assert(refresh_pkt.command.dataType == DataType::Read);
+    assert(refresh_pkt.messages[0].messageNumber == MessageNumber::ENUM_in_display_light);
+
+    // Nack clears confirmed state and returns to Idle
+    target.display_called = false;
+    Packet nack_pkt = Packet::create(Address::parse("80.ff.00"), DataType::Nack,
+                                     MessageNumber::ENUM_in_display_light, 0);
+    nack_pkt.sa = Address::parse("20.00.01");
+    nack_pkt.command.packetNumber = refresh_pkt.command.packetNumber;
+    assert(protocol.process_display_packet(&target, nack_pkt) == true);
+    assert(target.display_called == true);
+    assert(!target.last_display.has_value());
+
+    // Power Notification invalidates state without swallowing the packet and triggers a Read
+    target.display_called = false;
+    target.last_publish_data.clear();
+    Packet power_notif = Packet::create(Address::parse("80.ff.00"), DataType::Notification,
+                                        MessageNumber::ENUM_in_operation_power, 1);
+    power_notif.sa = Address::parse("20.00.01");
+    assert(protocol.process_display_packet(&target, power_notif) == false);
+    assert(target.display_called == true);
+    assert(!target.last_display.has_value());
+    protocol.protocol_update(&target);
+    assert(!target.last_publish_data.empty());
+    auto power_read_bytes = hex_to_bytes(target.last_publish_data);
+    Packet power_read_pkt;
+    assert(power_read_pkt.decode(power_read_bytes).type == DecodeResultType::Processed);
+    assert(power_read_pkt.command.dataType == DataType::Read);
+
+    // Read timeout (elapsed >= 2000ms) during protocol_update resets to Idle and clears state
+    target.now_ms += 2500;
+    target.display_called = false;
+    target.last_display = true;
+    protocol.protocol_update(&target);
+    assert(target.display_called == true);
+    assert(!target.last_display.has_value());
 
     // Write command sends Request for 0x4016 = 0
     ProtocolRequest req;
@@ -1809,6 +1904,35 @@ void test_nasa_wired_controller_sleep()
     assert(decoded.messages.size() == 1);
     assert(decoded.messages[0].messageNumber == MessageNumber::ENUM_in_wired_controller_sleep);
     assert(decoded.messages[0].value == 1);
+
+    // sleep_wired_controller=false encodes 0x4048 = 0
+    target.last_publish_data.clear();
+    ProtocolRequest r_off;
+    r_off.sleep_wired_controller = false;
+    protocol.publish_request(&target, "20.00.00", r_off);
+    protocol.protocol_update(&target);
+    auto off_bytes = hex_to_bytes(target.last_publish_data);
+    Packet off_decoded;
+    assert(off_decoded.decode(off_bytes).type == DecodeResultType::Processed);
+    assert(off_decoded.messages.size() == 1);
+    assert(off_decoded.messages[0].messageNumber == MessageNumber::ENUM_in_wired_controller_sleep);
+    assert(off_decoded.messages[0].value == 0);
+
+    // Reverse precedence: alt_mode queued after sleep_wired_controller=true clears sleep_wired_controller
+    target.last_publish_data.clear();
+    ProtocolRequest r_sleep;
+    r_sleep.sleep_wired_controller = true;
+    protocol.publish_request(&target, "20.00.00", r_sleep);
+    ProtocolRequest r_alt;
+    r_alt.alt_mode = 7;
+    protocol.publish_request(&target, "20.00.00", r_alt);
+    protocol.protocol_update(&target);
+    auto alt_bytes = hex_to_bytes(target.last_publish_data);
+    Packet alt_decoded;
+    assert(alt_decoded.decode(alt_bytes).type == DecodeResultType::Processed);
+    assert(alt_decoded.messages.size() == 1);
+    assert(alt_decoded.messages[0].messageNumber == MessageNumber::ENUM_in_alt_mode);
+    assert(alt_decoded.messages[0].value == 7);
 }
 
 void test_nasa_set_my_address()
@@ -1888,6 +2012,7 @@ int main(int argc, char *argv[])
 
     // Stage 2 upstream backport tests
     test_nasa_silence_mode();
+    test_nasa_hvac_action_dispatch();
     test_calc_action();
     test_nasa_display_light_state_machine();
     test_nasa_wired_controller_sleep();

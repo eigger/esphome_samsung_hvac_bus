@@ -52,6 +52,10 @@ external_components:
 # Configuration of AC component
 samsung_ac:
 
+  # (NASA only) Optional local controller address used as packet source (default: "80.ff.00").
+  # Allowed address classes: 50, 60, 62, 65, 6a, 80. Must not match any entry under `devices:`.
+  #device_address: "80.ff.00"
+
   # non_nasa_keepalive: Prevents some Non-NASA units from sleeping when idle.
   # This increases bus traffic slightly; disable if you don't need idle telemetry.
   non_nasa_keepalive: true
@@ -77,13 +81,19 @@ samsung_ac:
   # For half duplex RS485 board with DI, DE, RE, and RO pins, you have to control read/write with control pin
   # see https://microcontrollerslab.com/rs485-serial-communication-esp32-esp8266-tutorial/ for wiring
   #flow_control_pin: GPIO4
+  # Optional RS485 transmit delay (ms, 0-100) after switching flow_control_pin to write mode
+  #flow_control_tx_delay_ms: 0
 
   # Capabilities: Define which features your AC system supports.
-  # - fan_modes and heat_mode are enabled by default (set heat_mode: false for cooling-only units)
-  # - vertical_swing and horizontal_swing are disabled by default
+  # - fan_modes, turbo_mode and heat_mode are enabled by default (set heat_mode: false for cooling-only units)
+  # - vertical_swing, horizontal_swing, fan_mode_medium, hvac_action and defrosting_action are disabled by default
   # You can set these globally here, or override per indoor unit under `devices:`
   capabilities:
     fan_modes: true
+    turbo_mode: true
+    fan_mode_medium: false # Use "medium" instead of "middle" for HA fan mode ordering
+    hvac_action: false     # NASA only: report climate hvac_action from thermo state (0x4028)
+    defrosting_action: false # Opt-in CLIMATE_ACTION_DEFROSTING (requires HA support)
     heat_mode: true
     vertical_swing: true
     horizontal_swing: true
@@ -92,6 +102,10 @@ samsung_ac:
     presets: 
       # Short version - a quick and simple way to enable presets.
       quiet: true
+      # Sleep preset with optional NASA wired controller sync (0x4048; requires value: 1)
+      sleep:
+        enabled: true
+        #wired_controller: true
       # Long version - allows customization, including localized names and control over enabling the presets.
       fast:
         name: "Fast cooling"
@@ -195,7 +209,19 @@ samsung_ac:
       # Defrost mode status
       defrost_mode:
         name: "Kitchen Defrost"
-      # Silent/quiet mode status
+      # Filter clean warning binary sensor (0x4027) and NASA filter reset button (0x4025)
+      filter_warning:
+        name: "Kitchen Filter Warning"
+      filter_reset:
+        name: "Kitchen Filter Reset"
+      # Indoor display lighting switch (NASA indoor only, 0x4016)
+      display_light:
+        name: "Kitchen Display Light"
+        state_valid:
+          name: "Kitchen Display Light Valid"
+        refresh:
+          name: "Kitchen Display Light Refresh"
+      # Silence mode switch (NASA 0x4046)
       silence_mode:
         name: "Kitchen Silence"
       # Whether this indoor unit is fitted with S-Plasma Ion (read-only capability flag)
