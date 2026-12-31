@@ -99,6 +99,7 @@ namespace esphome
             // a remote-controller filter reset. The elapsed-hours counter behind it is never
             // broadcast - 232 undefined addresses across the Enum, Variable and LongVariable
             // ranges were swept without finding one.
+            NASA_FILTER_CLEAN = 0x4025,
             ENUM_in_filter_warning = 0x4027,  // no vendor definition (community-sourced) | 0=Off; 1=Due
 
             VAR_in_temp_target_f = 0x4201,  // [RW] Zone1 Room Set Temp. / Set Temperature | Celsius | /10 | signed | -41..150
