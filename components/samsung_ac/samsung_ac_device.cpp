@@ -20,6 +20,8 @@ namespace esphome
       {
         traits.add_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_HUMIDITY);
       }
+      if (device->supports_action())
+        traits.add_feature_flags(climate::CLIMATE_SUPPORTS_ACTION);
 
       traits.set_visual_temperature_step(1);
       traits.set_visual_min_temperature(16);
@@ -36,21 +38,20 @@ namespace esphome
       }
 
       if (device->supports_fan_modes()) {
+        // ESPHome lists standard fan modes in enum order, so "middle" ends up after
+        // "high" in Home Assistant. fan_mode_medium exposes "medium" instead, which
+        // sorts as auto, low, medium, high. Off by default to keep "middle" working.
         traits.set_supported_fan_modes({climate::CLIMATE_FAN_HIGH,
-                                        climate::CLIMATE_FAN_MIDDLE,
+                                        device->fan_mode_medium() ? climate::CLIMATE_FAN_MEDIUM
+                                                                  : climate::CLIMATE_FAN_MIDDLE,
                                         climate::CLIMATE_FAN_LOW,
                                         climate::CLIMATE_FAN_AUTO});
-
-        static const char *CUSTOM_FAN_MODES[] = {"Turbo"};
-        this->set_supported_custom_fan_modes(CUSTOM_FAN_MODES);
       }
 
       {
         auto supported = device->get_supported_alt_modes();
         if (!supported->empty())
         {
-          std::vector<const char *> custom_presets;
-
           for (const AltModeDesc &mode : *supported)
           {
             auto preset = altmodename_to_preset(mode.name);
@@ -58,15 +59,6 @@ namespace esphome
             {
               traits.add_supported_preset(preset.value());
             }
-            else
-            {
-              custom_presets.push_back(mode.name.c_str());
-            }
-          }
-
-          if (!custom_presets.empty())
-          {
-            this->set_supported_custom_presets(custom_presets);
           }
         }
       }
@@ -168,6 +160,19 @@ namespace esphome
         ESP_LOGW(TAG, "Unsupported alt_mode %s", name.c_str());
         return;
       }
+      if (device->is_sleep_wired_controller(mode->value))
+      {
+        // Setting 0x4048 makes the unit switch 0x4060 to Sleep and the wired controller show its icon
+        request.sleep_wired_controller = true;
+        device->set_wired_sleep_unconfirmed(true);
+        return;
+      }
+      // Also when Sleep was just sent and not reported yet: 0x4060 = 0 alone does not clear the wired Sleep
+      if (device->in_sleep_wired_controller())
+      {
+        request.sleep_wired_controller = false;
+        device->set_wired_sleep_unconfirmed(false);
+      }
       request.alt_mode = mode->value;
     }
 
@@ -176,6 +181,8 @@ namespace esphome
       auto fanmode = fanmode_to_climatefanmode(value);
       if (fanmode.has_value())
       {
+        if (*fanmode == climate::CLIMATE_FAN_MIDDLE && device->fan_mode_medium())
+          fanmode = climate::CLIMATE_FAN_MEDIUM;
         this->set_fan_mode_(*fanmode);
         this->clear_custom_fan_mode_();
       }

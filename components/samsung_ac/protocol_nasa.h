@@ -82,10 +82,12 @@ namespace esphome
             ENUM_in_fan_mode_real = 0x4007,  // [R] Fan Speed | 0..254 | 1=Low; 2=Mid; 3=High; 4=Turbo; 10=AutoLow; 11=AutoMid; 12=AutoHigh; 13=UL; 14=LL; 15=HH; 16=Spee...
 
             ENUM_in_louver_hl_swing = 0x4011,  // [RW] Wind direction(Vertical) | 0=Off; 1=On
+            ENUM_in_display_light = 0x4016,
             ENUM_in_louver_lr_swing = 0x407e,  // [RW] Wind direction(Horizontal) | 0=Off; 1=On
 
             ENUM_in_state_humidity_percent = 0x4038,  // [R] Humidity | 0..100
 
+            ENUM_in_wired_controller_sleep = 0x4048, // Sleep as set by the wired controller; the unit then sets 0x4060 = 1
             ENUM_in_alt_mode = 0x4060,  // [R] Wind Free | 0=OFF; 9=ON | also known as ENUM_IN_ALTERNATIVE_MODE
             ENUM_in_water_heater_power = 0x4065,  // [RW] DHW Power / WaterHeaterPower | 0=Off; 1=On
             ENUM_in_water_heater_mode = 0x4066,  // [RW] DHW Mode / WaterHeaterMode | 0..3 | 0=Eco; 1=Standard; 2=Power; 3=Force
@@ -505,6 +507,7 @@ namespace esphome
 
             static Address parse(const std::string &str);
             static Address get_my_address();
+            static void set_my_address(const Address &address);
 
             void decode(std::vector<uint8_t> &data, unsigned int index);
             void encode(std::vector<uint8_t> &data);
@@ -583,8 +586,22 @@ namespace esphome
 
             void publish_request(MessageTarget *target, const std::string &address, ProtocolRequest &request) override;
             void protocol_update(MessageTarget *target) override;
+            void enable_display_light(const std::string &address) override;
+            void refresh_display_light(const std::string &address) override;
+            bool process_display_packet(MessageTarget *target, Packet &packet);
 
         protected:
+            enum class DisplayPhase { Idle, ReadDue, ReadQueued, Reading, CommandQueued, CommandSent };
+            struct DisplayState
+            {
+                DisplayPhase phase = DisplayPhase::ReadDue;
+                uint8_t packet_number = 0;
+                uint32_t sent_at = 0;
+                optional<bool> power;
+                bool refresh_pending = false;
+            };
+            std::map<std::string, DisplayState> displays_;
+            void update_displays(MessageTarget *target);
             std::map<std::string, ProtocolRequest> outgoing_queue_; // std::string address -> ProtocolRequest
         };
 

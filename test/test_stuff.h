@@ -102,6 +102,19 @@ public:
         last_set_automatic_cleaning_value = value;
     }
 
+    std::string last_set_silence_mode_address;
+    bool last_set_silence_mode_value;
+    void set_silence_mode(const std::string address, bool value) override
+    {
+        cout << "> " << address << " set_silence_mode=" << to_string(value) << endl;
+        last_set_silence_mode_address = address;
+        last_set_silence_mode_value = value;
+    }
+
+    void set_thermo_state(const std::string address, bool value) override {}
+    void set_defrost_state(const std::string address, bool value) override {}
+    void set_operation_mode_real(const std::string address, int value) override {}
+
     std::string last_set_plasma_ion_address;
     bool last_set_plasma_ion_value;
     void set_plasma_ion(const std::string address, bool value) override
